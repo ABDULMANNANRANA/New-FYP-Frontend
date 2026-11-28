@@ -65,6 +65,11 @@ const GroupDashboard = ({ navigation, route }) => {
 
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [isCreator, setIsCreator] = useState(null);
+  const [deleting, setDeleting] = useState(false);
+  const [leaving, setLeaving] = useState(false);
+  const [taskView, setTaskView] = useState("pending"); // "pending" | "completed"
+  const MAX_GROUP_MEMBERS = 10;
 
   const getToken = useCallback(async () => {
     try {
@@ -152,7 +157,8 @@ const GroupDashboard = ({ navigation, route }) => {
 
     if (response.status === 403) {
       throw new Error(
-        "You are not a member of this group."
+        data?.message ||
+          "You are not allowed to access this group."
       );
     }
 
@@ -401,6 +407,37 @@ const GroupDashboard = ({ navigation, route }) => {
           ).toUpperCase()
         );
 
+        let resolvedCreator = null;
+        const directFlag = response?.isCreator ?? response?.IsCreator;
+        const storedUserId = await AsyncStorage.getItem("userId");
+
+        if (typeof directFlag === "boolean") {
+          resolvedCreator = directFlag;
+        } else if (storedUserId) {
+          let creatorId = response?.createdBy ?? response?.CreatedBy ?? null;
+
+          if (creatorId === null) {
+            try {
+              const groupsResponse = await apiFetch("/Task/groups");
+              const list = Array.isArray(groupsResponse?.data)
+                ? groupsResponse.data
+                : [];
+              const match = list.find(
+                (item) => String(item?.id ?? item?.Id) === String(groupId)
+              );
+              creatorId = match?.createdBy ?? match?.CreatedBy ?? null;
+            } catch (error) {
+              console.log("Creator lookup failed:", error);
+            }
+          }
+
+          if (creatorId !== null) {
+            resolvedCreator = Number(creatorId) === Number(storedUserId);
+          }
+        }
+
+        setIsCreator(resolvedCreator);
+
         setMembers(
           responseMembers.map(
             normalizeMember
@@ -538,12 +575,119 @@ const GroupDashboard = ({ navigation, route }) => {
   };
 
   const handleAddMember = () => {
+    if (members.length >= MAX_GROUP_MEMBERS) {
+      Alert.alert(
+        "Group Full",
+        `A group can have a maximum of ${MAX_GROUP_MEMBERS} members, including the creator.`
+      );
+      return;
+    }
+
     navigation.navigate(
       "AddMember",
       {
         groupId: Number(groupId),
         groupName,
       }
+    );
+  };
+
+  const confirmDeleteGroup = async () => {
+    if (deleting) return;
+
+    setDeleting(true);
+    try {
+      await apiFetch(
+        `/Task/group/${encodeURIComponent(groupId)}`,
+        { method: "DELETE" }
+      );
+
+      Alert.alert(
+        "Group Deleted",
+        `"${groupName}" and all its tasks have been deleted.`,
+        [
+          {
+            text: "OK",
+            onPress: () => navigation.goBack(),
+          },
+        ]
+      );
+    } catch (error) {
+      if (
+        error?.message !== "Authentication required" &&
+        error?.message !== "Session expired"
+      ) {
+        Alert.alert(
+          "Error",
+          error?.message || "Failed to delete group."
+        );
+      }
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  const handleDeleteGroup = () => {
+    if (!isCreator || deleting) return;
+
+    Alert.alert(
+      "Delete Group",
+      `Delete "${groupName}"? All of its tasks and members will be removed. This cannot be undone.`,
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Delete",
+          style: "destructive",
+          onPress: confirmDeleteGroup,
+        },
+      ]
+    );
+  };
+
+  const confirmLeaveGroup = async () => {
+    if (leaving) return;
+
+    setLeaving(true);
+    try {
+      await apiFetch(
+        `/Task/group/${encodeURIComponent(groupId)}/leave`,
+        { method: "POST" }
+      );
+
+      Alert.alert(
+        "Left Group",
+        `You left "${groupName}".`,
+        [{ text: "OK", onPress: () => navigation.goBack() }]
+      );
+    } catch (error) {
+      if (
+        error?.message !== "Authentication required" &&
+        error?.message !== "Session expired"
+      ) {
+        Alert.alert(
+          "Error",
+          error?.message || "Failed to exit group."
+        );
+      }
+    } finally {
+      setLeaving(false);
+    }
+  };
+
+  const handleLeaveGroup = () => {
+    if (isCreator !== false || leaving) return;
+
+    Alert.alert(
+      "Exit Group",
+      `Exit "${groupName}"? Tasks you picked will go back to the group for others to pick.`,
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Exit",
+          style: "destructive",
+          onPress: confirmLeaveGroup,
+        },
+      ]
     );
   };
 
@@ -594,6 +738,9 @@ const GroupDashboard = ({ navigation, route }) => {
           task.status
         ).toLowerCase() !== "completed"
     );
+
+  const visibleTasks =
+    taskView === "completed" ? completedTasks : pendingTasks;
 
   return (
     <SafeAreaView
@@ -666,19 +813,53 @@ const GroupDashboard = ({ navigation, route }) => {
           </Text>
         </View>
 
-        <TouchableOpacity
-          style={
-            styles.headerAddButton
-          }
-          onPress={handleAddMember}
-          activeOpacity={0.7}
-        >
-          <Icon
-            name="person-add-outline"
-            size={23}
-            color={primaryColor}
-          />
-        </TouchableOpacity>
+        <View style={styles.headerActions}>
+          {isCreator === true && (
+            <TouchableOpacity
+              style={styles.headerAddButton}
+              onPress={handleDeleteGroup}
+              disabled={deleting}
+              activeOpacity={0.7}
+              testID="group-delete-button"
+            >
+              {deleting ? (
+                <ActivityIndicator size="small" color="#DC2626" />
+              ) : (
+                <Icon name="trash-outline" size={22} color="#DC2626" />
+              )}
+            </TouchableOpacity>
+          )}
+
+          {isCreator === false && (
+            <TouchableOpacity
+              style={styles.headerAddButton}
+              onPress={handleLeaveGroup}
+              disabled={leaving}
+              activeOpacity={0.7}
+              testID="group-leave-button"
+            >
+              {leaving ? (
+                <ActivityIndicator size="small" color="#DC2626" />
+              ) : (
+                <Icon name="exit-outline" size={22} color="#DC2626" />
+              )}
+            </TouchableOpacity>
+          )}
+
+          {isCreator !== null && (
+            <TouchableOpacity
+              style={styles.headerAddButton}
+              onPress={handleAddMember}
+              activeOpacity={0.7}
+            >
+              <Icon
+                name="person-add-outline"
+                size={23}
+                color={primaryColor}
+              />
+            </TouchableOpacity>
+          )}
+        </View>
       </View>
 
       <ScrollView
@@ -975,7 +1156,7 @@ const GroupDashboard = ({ navigation, route }) => {
                 },
               ]}
             >
-              {tasks.length} total
+              {pendingTasks.length} active
             </Text>
           </View>
 
@@ -1055,6 +1236,41 @@ const GroupDashboard = ({ navigation, route }) => {
             </View>
           </View>
 
+          <View
+            style={[
+              styles.viewToggleRow,
+              { backgroundColor: cardBg, borderColor: borderColor },
+            ]}
+          >
+            {[
+              { key: "pending", label: "Pending", count: pendingTasks.length },
+              { key: "completed", label: "Completed", count: completedTasks.length },
+            ].map((option) => {
+              const active = taskView === option.key;
+              return (
+                <TouchableOpacity
+                  key={option.key}
+                  style={[
+                    styles.viewToggleButton,
+                    active && { backgroundColor: primaryColor },
+                  ]}
+                  onPress={() => setTaskView(option.key)}
+                  activeOpacity={0.7}
+                  testID={`task-view-${option.key}`}
+                >
+                  <Text
+                    style={[
+                      styles.viewToggleText,
+                      { color: active ? "#FFFFFF" : subTextColor },
+                    ]}
+                  >
+                    {option.label} ({option.count})
+                  </Text>
+                </TouchableOpacity>
+              );
+            })}
+          </View>
+
           {loading ? (
             <View
               style={
@@ -1080,7 +1296,7 @@ const GroupDashboard = ({ navigation, route }) => {
                 Loading group...
               </Text>
             </View>
-          ) : tasks.length === 0 ? (
+          ) : visibleTasks.length === 0 ? (
             <View
               style={[
                 styles.emptyCard,
@@ -1109,7 +1325,11 @@ const GroupDashboard = ({ navigation, route }) => {
                   },
                 ]}
               >
-                No Group Tasks
+                {taskView === "completed"
+                  ? "No Completed Tasks"
+                  : completedTasks.length > 0
+                  ? "All Tasks Done"
+                  : "No Group Tasks"}
               </Text>
 
               <Text
@@ -1127,7 +1347,7 @@ const GroupDashboard = ({ navigation, route }) => {
             </View>
           ) : (
             <View>
-              {tasks.map(
+              {visibleTasks.map(
                 (task, index) => {
                   const isCompleted =
                     String(
@@ -1638,6 +1858,11 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
 
+  headerActions: {
+    flexDirection: "row",
+    alignItems: "center",
+  },
+
   content: {
     paddingHorizontal: 16,
     paddingTop: 16,
@@ -1778,6 +2003,23 @@ const styles = StyleSheet.create({
     fontSize: 12,
   },
 
+  viewToggleRow: {
+    flexDirection: "row",
+    borderWidth: 1,
+    borderRadius: 12,
+    padding: 4,
+    marginBottom: 14,
+  },
+  viewToggleButton: {
+    flex: 1,
+    paddingVertical: 10,
+    borderRadius: 9,
+    alignItems: "center",
+  },
+  viewToggleText: {
+    fontSize: 14,
+    fontWeight: "600",
+  },
   statsRow: {
     flexDirection:
       width < 360

@@ -1,671 +1,817 @@
-import React, { useState } from 'react';
+
+
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  View,
-  Text,
-  TouchableOpacity,
+  ActivityIndicator,
+  Alert,
+  Linking,
+  RefreshControl,
   ScrollView,
   StatusBar,
   StyleSheet,
-  ActivityIndicator,
-  Alert,
+  Text,
+  TouchableOpacity,
+  View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { WebView } from 'react-native-webview';
 import Icon from '@react-native-vector-icons/ionicons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
 import { BASE_URL } from '../../config/api';
 import { useTheme } from '../../context/ThemeContext';
+import { useCurrentLocation } from '../../context/LocationContext';
+import { buildOsmMapHtml } from '../../services/osmMap';
+import {
+  distanceToTask,
+  formatCoordinates,
+  formatDistance,
+  taskRadiusMeters,
+} from '../../services/location';
 
-// ============================================================
-// RESET TO LOGIN
-// ============================================================
+// ---------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------
 const goToLogin = navigation => {
   navigation.reset({
     index: 0,
     routes: [
       {
         name: 'AuthStack',
-        state: {
-          routes: [{ name: 'Login' }],
-        },
+        state: { routes: [{ name: 'Login' }] },
       },
     ],
   });
 };
 
-// ============================================================
-// GROUP TASK OVERVIEW
-//
-// Shows a group task and lets the member PICK or IGNORE it.
-// Both actions notify every OTHER group member and appear in
-// the group's Recent Activity feed:
-//
-//   POST /api/Task/{id}/pick    -> "X picked the task ..."
-//   POST /api/Task/{id}/ignore  -> "X ignored the task ..."
-// ============================================================
+const MONTHS = [
+  'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+  'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+];
+
+/** "2026-08-10" -> "10 Aug 2026" */
+const formatDate = value => {
+  if (!value) return '—';
+  const part = String(value).slice(0, 10);
+  const [year, month, day] = part.split('-').map(Number);
+  if (!year || !month || !day) return part;
+  return `${day} ${MONTHS[month - 1] || month} ${year}`;
+};
+
+/** "14:30:00" / "14:30" -> "2:30 PM" */
+const formatTime = value => {
+  if (!value) return '—';
+  const [hRaw, mRaw] = String(value).split(':');
+  const h = Number(hRaw);
+  const m = Number(mRaw || 0);
+  if (!Number.isFinite(h)) return String(value).slice(0, 5);
+  const suffix = h >= 12 ? 'PM' : 'AM';
+  const hour12 = h % 12 === 0 ? 12 : h % 12;
+  return `${hour12}:${String(m).padStart(2, '0')} ${suffix}`;
+};
+
+const initialsOf = name => {
+  const parts = String(name || '').trim().split(/\s+/).filter(Boolean);
+  if (!parts.length) return '?';
+  return (parts[0][0] + (parts[1]?.[0] || '')).toUpperCase();
+};
+
+// ---------------------------------------------------------------------
+// Small presentational pieces
+// ---------------------------------------------------------------------
+const SectionTitle = ({ icon, title, colors, right }) => (
+  <View style={styles.sectionHeader}>
+    <View style={[styles.sectionIcon, { backgroundColor: colors.primarySoft }]}>
+      <Icon name={icon} size={15} color={colors.primary} />
+    </View>
+    <Text style={[styles.sectionTitle, { color: colors.text }]}>{title}</Text>
+    {right || null}
+  </View>
+);
+
+const InfoRow = ({ icon, label, value, colors, last }) => (
+  <View style={[styles.infoRow, !last && { borderBottomColor: colors.border, borderBottomWidth: StyleSheet.hairlineWidth }]}>
+    <View style={[styles.infoIcon, { backgroundColor: colors.primarySoft }]}>
+      <Icon name={icon} size={15} color={colors.primary} />
+    </View>
+    <View style={styles.infoTextGroup}>
+      <Text style={[styles.infoLabel, { color: colors.muted }]}>{label}</Text>
+      <Text style={[styles.infoValue, { color: colors.text }]}>{value}</Text>
+    </View>
+  </View>
+);
+
+const Chip = ({ icon, label, bg, fg }) => (
+  <View style={[styles.chip, { backgroundColor: bg }]}>
+    {icon ? <Icon name={icon} size={11} color={fg} /> : null}
+    <Text style={[styles.chipText, { color: fg }]}>{label}</Text>
+  </View>
+);
+
+// ---------------------------------------------------------------------
+// Screen
+// ---------------------------------------------------------------------
 const TaskGroupOverviewScreen = ({ navigation, route }) => {
-  const { theme } = useTheme();
+  const { theme, isDark } = useTheme();
+  const { position } = useCurrentLocation();
 
-  const { task } = route?.params || {};
+  const routeTask = route?.params?.task || {};
+  const routeGroupName =
+    route?.params?.groupName || route?.params?.group?.name || '';
 
-  // Dynamic Theme Colors
-  const bgColor = theme?.bg || '#F4F6F9';
-  const cardBg = theme?.card || '#FFFFFF';
-  const textColor = theme?.text || '#0F172A';
-  const subTextColor = theme?.subText || '#64748B';
-  const navBg = theme?.bottomNav || '#0F172A';
-  const primaryColor = theme?.primary || '#2563EB';
+  // Full task: route params first, then refreshed from the detail API.
+  const [task, setTask] = useState(routeTask);
+  const [detailLoading, setDetailLoading] = useState(Boolean(routeTask?.id));
+  const [refreshing, setRefreshing] = useState(false);
+  const [currentUserId, setCurrentUserId] = useState(null);
+  const [action, setAction] = useState(''); // 'pick' | 'ignore' | 'done' | 'delete' | ''
 
-  const taskTitle = task?.title || 'Group Task';
+  // ---- professional palette (respects app theme, sane fallbacks) ----
+  const colors = useMemo(
+    () => ({
+      bg: isDark ? '#0B1220' : '#EEF3F9',
+      card: isDark ? '#162032' : '#FFFFFF',
+      cardSoft: isDark ? '#1C2A42' : '#F3F7FD',
+      text: isDark ? '#F1F5F9' : '#0F172A',
+      muted: isDark ? '#94A3B8' : '#64748B',
+      border: isDark ? '#263650' : '#E2E8F0',
+      primary: '#2563EB',
+      primaryDark: '#1D4ED8',
+      primarySoft: isDark ? 'rgba(59,130,246,0.16)' : 'rgba(37,99,235,0.10)',
+      heroBg: isDark ? '#132747' : '#1E40AF',
+      navBg: theme?.bottomNav || (isDark ? '#0F172A' : '#111827'),
+      success: '#16A34A',
+      successSoft: isDark ? 'rgba(22,163,74,0.16)' : '#DCFCE7',
+      warning: '#D97706',
+      warningSoft: isDark ? 'rgba(217,119,6,0.16)' : '#FEF3C7',
+      danger: '#DC2626',
+      dangerSoft: isDark ? 'rgba(220,38,38,0.14)' : '#FEE2E2',
+    }),
+    [isDark, theme?.bottomNav],
+  );
 
-  // A task is "taken" when it is completed OR someone already
-  // picked it (assignedTo is set by the pick API).
-  const alreadyPicked =
-    String(task?.status || '').toLowerCase() === 'done' ||
-    String(task?.status || '').toLowerCase() === 'completed' ||
-    Boolean(task?.isCompleted) ||
-    (task?.assignedTo !== null &&
-      task?.assignedTo !== undefined);
-
-  const [picked, setPicked] = useState(alreadyPicked);
-  const [loading, setLoading] = useState(false);
-
-  // ============================================================
-  // GET TOKEN
-  // ============================================================
-  const getToken = async () => {
+  // -------------------------------------------------------------------
+  // Auth helpers
+  // -------------------------------------------------------------------
+  const getToken = useCallback(async () => {
     try {
       const token = await AsyncStorage.getItem('token');
-
       if (!token) {
-        Alert.alert(
-          'Session Expired',
-          'Please login again.',
-          [
-            {
-              text: 'OK',
-              onPress: () => goToLogin(navigation),
-            },
-          ]
-        );
-
+        Alert.alert('Session Expired', 'Please login again.', [
+          { text: 'OK', onPress: () => goToLogin(navigation) },
+        ]);
         return null;
       }
-
       return token;
-    } catch (error) {
-      console.log('Token Error:', error);
+    } catch {
       return null;
     }
-  };
+  }, [navigation]);
 
-  // ============================================================
-  // PICK TASK
-  //
-  // POST /api/Task/{id}/pick
-  //
-  // Assigns the task to the logged-in user and notifies every
-  // OTHER group member ("X picked the task ..."), which also
-  // shows up in the group's Recent Activity feed.
-  // ============================================================
+  useEffect(() => {
+    AsyncStorage.getItem('userId').then(id => setCurrentUserId(id)).catch(() => {});
+  }, []);
+
+  // -------------------------------------------------------------------
+  // FIX: load the FULL task (this carries the saved place fields even
+  // when the caller only passed a partial task object).
+  // -------------------------------------------------------------------
+  const loadDetail = useCallback(
+    async (isRefresh = false) => {
+      const taskId = routeTask?.id;
+      if (!taskId) {
+        setDetailLoading(false);
+        return;
+      }
+      if (isRefresh) setRefreshing(true);
+
+      try {
+        const token = await AsyncStorage.getItem('token');
+        if (!token) return;
+
+        const response = await fetch(`${BASE_URL}/Task/task/${taskId}`, {
+          method: 'GET',
+          headers: {
+            Accept: 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+        });
+
+        if (response.status === 401) {
+          Alert.alert('Session Expired', 'Please login again.', [
+            { text: 'OK', onPress: () => goToLogin(navigation) },
+          ]);
+          return;
+        }
+
+        const text = await response.text();
+        let data = null;
+        try {
+          data = text ? JSON.parse(text) : null;
+        } catch {
+          data = null;
+        }
+
+        if (response.ok && data?.success && data?.data) {
+          // Route params first (they hold mentions/group context),
+          // fresh API detail overrides and completes them.
+          setTask(prev => ({ ...prev, ...data.data }));
+        }
+      } catch {
+        // Offline / server down: keep showing what we already have.
+      } finally {
+        setDetailLoading(false);
+        setRefreshing(false);
+      }
+    },
+    [routeTask?.id, navigation],
+  );
+
+  useEffect(() => {
+    loadDetail();
+  }, [loadDetail]);
+
+  // -------------------------------------------------------------------
+  // Derived values
+  // -------------------------------------------------------------------
+  const latitude = Number(task?.latitude ?? task?.Latitude);
+  const longitude = Number(task?.longitude ?? task?.Longitude);
+  const hasPlace =
+    task?.latitude != null &&
+    task?.longitude != null &&
+    Number.isFinite(latitude) &&
+    Number.isFinite(longitude) &&
+    !(latitude === 0 && longitude === 0);
+
+  const radiusMeters = taskRadiusMeters(task);
+  const geofenceOn = hasPlace && task?.geofenceEnabled !== false;
+  // A task was meant to remind by place, but no coordinates arrived.
+  const placeMissing = !hasPlace && task?.geofenceEnabled === true;
+
+  const hasDueTime = /^\d{1,2}:\d{2}/.test(String(task?.dueTime || ''));
+  const isTimeBased =
+    (task?.isTimeBased === true || String(task?.isTimeBased) === 'true') && hasDueTime;
+  const groupName = task?.groupName || routeGroupName || 'Group';
+
+  const statusText = String(task?.status || 'Pending');
+  const isDone =
+    statusText.toLowerCase() === 'done' ||
+    statusText.toLowerCase() === 'completed' ||
+    Boolean(task?.isCompleted);
+  const assignedTo = task?.assignedTo ?? task?.AssignedTo ?? null;
+  const pickedByMe =
+    assignedTo != null &&
+    currentUserId != null &&
+    String(assignedTo) === String(currentUserId);
+  const pickedByOther = assignedTo != null && currentUserId != null && !pickedByMe;
+  const picked = assignedTo != null;
+
+  const statusChip = isDone
+    ? { label: 'COMPLETED', bg: colors.successSoft, fg: colors.success, icon: 'checkmark-circle' }
+    : pickedByMe
+      ? { label: 'PICKED BY YOU', bg: colors.primarySoft, fg: colors.primary, icon: 'hand-left' }
+      : pickedByOther
+        ? { label: `PICKED BY ${String(task?.assignedToName || 'A MEMBER').toUpperCase()}`, bg: colors.warningSoft, fg: colors.warning, icon: 'person' }
+        : { label: statusText.toUpperCase(), bg: colors.warningSoft, fg: colors.warning, icon: 'time' };
+
+  const typeChip = hasPlace
+    ? { label: 'LOCATION BASED', icon: 'location' }
+    : isTimeBased
+      ? { label: 'TIME BASED', icon: 'time' }
+      : { label: 'NON-TIME BASED', icon: 'calendar' };
+
+  const distanceFromMe = useMemo(
+    () => (hasPlace && position ? distanceToTask(position, task) : null),
+    [hasPlace, position, task],
+  );
+
+  const mapHtml = useMemo(() => {
+    if (!hasPlace) return null;
+    return buildOsmMapHtml({
+      latitude,
+      longitude,
+      radius: radiusMeters,
+      userLatitude: position?.latitude ?? null,
+      userLongitude: position?.longitude ?? null,
+    });
+  }, [hasPlace, latitude, longitude, radiusMeters, position?.latitude, position?.longitude]);
+
+  const mentions = useMemo(() => {
+    const raw = Array.isArray(task?.mentions) ? task.mentions : [];
+    return raw
+      .map(m => m?.mentionedUserName || m?.name || m?.fullName || '')
+      .map(s => String(s).trim())
+      .filter(Boolean);
+  }, [task?.mentions]);
+
+  // -------------------------------------------------------------------
+  // External maps
+  // -------------------------------------------------------------------
+  const openInMaps = useCallback(() => {
+    if (!hasPlace) return;
+    const url =
+      `https://www.openstreetmap.org/?mlat=${latitude}&mlon=${longitude}` +
+      `#map=17/${latitude}/${longitude}`;
+    Linking.openURL(url).catch(() =>
+      Alert.alert('Error', 'Could not open the map.'),
+    );
+  }, [hasPlace, latitude, longitude]);
+
+  const openDirections = useCallback(() => {
+    if (!hasPlace) return;
+    const url = `https://www.google.com/maps/dir/?api=1&destination=${latitude},${longitude}`;
+    Linking.openURL(url).catch(() =>
+      Alert.alert('Error', 'Could not open directions.'),
+    );
+  }, [hasPlace, latitude, longitude]);
+
+  // -------------------------------------------------------------------
+  // Actions
+  // -------------------------------------------------------------------
+  const callAction = useCallback(
+    async (actionName, url, method) => {
+      if (!task?.id) {
+        Alert.alert('Error', 'Task ID is missing.');
+        return null;
+      }
+      setAction(actionName);
+      try {
+        const token = await getToken();
+        if (!token) return null;
+
+        const response = await fetch(url, {
+          method,
+          headers: {
+            Accept: 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+        });
+
+        let data = {};
+        try {
+          data = await response.json();
+        } catch {
+          data = {};
+        }
+
+        if (response.status === 401) {
+          Alert.alert('Session Expired', 'Please login again.', [
+            { text: 'OK', onPress: () => goToLogin(navigation) },
+          ]);
+          return null;
+        }
+
+        if (!response.ok || data?.success === false) {
+          throw new Error(data?.message || 'Request failed. Please try again.');
+        }
+        return data;
+      } catch (error) {
+        Alert.alert('Error', error?.message || 'Unable to connect to the server.');
+        return null;
+      } finally {
+        setAction('');
+      }
+    },
+    [task?.id, getToken, navigation],
+  );
+
   const PickTaskByMe = async () => {
-    if (!task?.id) {
-      Alert.alert('Error', 'Task ID is missing.');
-      return;
-    }
-
-    try {
-      setLoading(true);
-
-      const token = await getToken();
-
-      if (!token) {
-        return;
-      }
-
-      const response = await fetch(
-        `${BASE_URL}/Task/${task.id}/pick`,
-        {
-          method: 'POST',
-          headers: {
-            Accept: 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-        }
-      );
-
-      let data = {};
-
-      try {
-        data = await response.json();
-      } catch (error) {
-        data = {};
-      }
-
-      console.log('Pick Task Response:', data);
-
-      // ========================================================
-      // SESSION EXPIRED
-      // ========================================================
-      if (response.status === 401) {
-        Alert.alert(
-          'Session Expired',
-          'Please login again.',
-          [
-            {
-              text: 'OK',
-              onPress: () => goToLogin(navigation),
-            },
-          ]
-        );
-
-        return;
-      }
-
-      // ========================================================
-      // CHECK RESPONSE
-      // ========================================================
-      if (!response.ok || !data?.success) {
-        throw new Error(data?.message || 'Failed to pick task');
-      }
-
-      // ========================================================
-      // SUCCESS
-      // ========================================================
-      setPicked(true);
-
-      Alert.alert(
-        '✅ Task Picked!',
-        `"${task.title || 'Task'}" has been picked. Other group members have been notified.`,
-        [
-          {
-            text: 'OK',
-            onPress: () => {
-              navigation.goBack();
-            },
-          },
-        ]
-      );
-    } catch (error) {
-      console.log('Pick Task Error:', error);
-
-      Alert.alert(
-        'Error',
-        error?.message || 'Unable to connect to the server.'
-      );
-    } finally {
-      setLoading(false);
-    }
+    const data = await callAction('pick', `${BASE_URL}/Task/${task.id}/pick`, 'POST');
+    if (!data) return;
+    setTask(prev => ({
+      ...prev,
+      assignedTo: data.assignedTo ?? currentUserId,
+      assignedToName: data.assignedToName || prev.assignedToName || 'You',
+    }));
+    Alert.alert('Task Picked', `"${task.title || 'Task'}" is now assigned to you. Group members have been notified.`);
   };
 
-  // ============================================================
-  // IGNORE TASK
-  //
-  // POST /api/Task/{id}/ignore
-  //
-  // Tells the group this member will not take the task and
-  // notifies every OTHER group member ("X ignored the task ..."),
-  // which also shows in Recent Activity.
-  // ============================================================
-  const IgnoreTaskByMe = async () => {
-    if (!task?.id) {
-      Alert.alert('Error', 'Task ID is missing.');
-      return;
-    }
-
-    try {
-      setLoading(true);
-
-      const token = await getToken();
-
-      if (!token) {
-        return;
-      }
-
-      const response = await fetch(
-        `${BASE_URL}/Task/${task.id}/ignore`,
+  const IgnoreTaskByMe = () => {
+    Alert.alert(
+      'Ignore this task?',
+      'The group will be notified that you will not take this task.',
+      [
+        { text: 'Cancel', style: 'cancel' },
         {
-          method: 'POST',
-          headers: {
-            Accept: 'application/json',
-            Authorization: `Bearer ${token}`,
+          text: 'Ignore',
+          style: 'destructive',
+          onPress: async () => {
+            const data = await callAction('ignore', `${BASE_URL}/Task/${task.id}/ignore`, 'POST');
+            if (data) navigation.goBack();
           },
-        }
-      );
-
-      let data = {};
-
-      try {
-        data = await response.json();
-      } catch (error) {
-        data = {};
-      }
-
-      console.log('Ignore Task Response:', data);
-
-      // ========================================================
-      // SESSION EXPIRED
-      // ========================================================
-      if (response.status === 401) {
-        Alert.alert(
-          'Session Expired',
-          'Please login again.',
-          [
-            {
-              text: 'OK',
-              onPress: () => goToLogin(navigation),
-            },
-          ]
-        );
-
-        return;
-      }
-
-      // ========================================================
-      // CHECK RESPONSE
-      // ========================================================
-      if (!response.ok || !data?.success) {
-        throw new Error(data?.message || 'Failed to ignore task');
-      }
-
-      // ========================================================
-      // SUCCESS
-      // ========================================================
-      Alert.alert(
-        'Task Ignored',
-        `"${task.title || 'Task'}" has been ignored. Other group members have been notified.`,
-        [
-          {
-            text: 'OK',
-            onPress: () => {
-              navigation.goBack();
-            },
-          },
-        ]
-      );
-    } catch (error) {
-      console.log('Ignore Task Error:', error);
-
-      Alert.alert(
-        'Error',
-        error?.message || 'Unable to connect to the server.'
-      );
-    } finally {
-      setLoading(false);
-    }
+        },
+      ],
+    );
   };
 
-  // ============================================================
-  // DELETE TASK
-  // ============================================================
-  const DeleteTask = async () => {
+  const MarkAsDone = async () => {
+    const data = await callAction('done', `${BASE_URL}/Task/${task.id}/done`, 'POST');
+    if (!data) return;
+    setTask(prev => ({ ...prev, status: 'Done', isCompleted: true }));
+    Alert.alert('Completed', `"${task.title || 'Task'}" has been marked as done.`);
+  };
+
+  const DeleteTask = () => {
     if (!task?.id) {
       Alert.alert('Error', 'Task ID is missing.');
       return;
     }
-
     Alert.alert(
       'Delete Task',
-      'Are you sure you want to delete this task?',
+      'Are you sure you want to delete this task? This cannot be undone.',
       [
-        {
-          text: 'Cancel',
-          style: 'cancel',
-        },
+        { text: 'Cancel', style: 'cancel' },
         {
           text: 'Delete',
           style: 'destructive',
           onPress: async () => {
-            try {
-              setLoading(true);
-
-              const token = await getToken();
-
-              if (!token) {
-                return;
-              }
-
-              const response = await fetch(
-                `${BASE_URL}/Task/${task.id}`,
-                {
-                  method: 'DELETE',
-                  headers: {
-                    Accept: 'application/json',
-                    Authorization: `Bearer ${token}`,
-                  },
-                }
-              );
-
-              let data = {};
-
-              try {
-                data = await response.json();
-              } catch (error) {
-                data = {};
-              }
-
-              console.log('Delete Task Response:', data);
-
-              // ==================================================
-              // SESSION EXPIRED
-              // ==================================================
-              if (response.status === 401) {
-                Alert.alert(
-                  'Session Expired',
-                  'Please login again.',
-                  [
-                    {
-                      text: 'OK',
-                      onPress: () => goToLogin(navigation),
-                    },
-                  ]
-                );
-
-                return;
-              }
-
-              // ==================================================
-              // CHECK RESPONSE
-              // ==================================================
-              if (!response.ok || !data?.success) {
-                throw new Error(
-                  data?.message || 'Failed to delete task'
-                );
-              }
-
-              // ==================================================
-              // SUCCESS
-              // ==================================================
-              Alert.alert(
-                '✅ Deleted!',
-                `"${task.title || 'Task'}" has been deleted successfully.`,
-                [
-                  {
-                    text: 'OK',
-                    onPress: () => {
-                      navigation.goBack();
-                    },
-                  },
-                ]
-              );
-            } catch (error) {
-              console.log('Delete Task Error:', error);
-
-              Alert.alert(
-                'Error',
-                error?.message || 'Unable to connect to the server.'
-              );
-            } finally {
-              setLoading(false);
+            // Backend route is DELETE api/Task/task/{id}
+            // (the old `/Task/${id}` URL matched no route and 404'd).
+            const data = await callAction('delete', `${BASE_URL}/Task/task/${task.id}`, 'DELETE');
+            if (data) {
+              Alert.alert('Deleted', 'Task deleted successfully.', [
+                { text: 'OK', onPress: () => navigation.goBack() },
+              ]);
             }
           },
         },
-      ]
+      ],
     );
   };
 
-  // ============================================================
-  // STATUS BADGE
-  // ============================================================
-  const isDone =
-    String(task?.status || '').toLowerCase() === 'done' ||
-    String(task?.status || '').toLowerCase() === 'completed' ||
-    Boolean(task?.isCompleted);
+  const busy = action !== '';
 
-  const statusLabel = isDone
-    ? 'Completed'
-    : picked
-    ? 'Picked'
-    : 'Pending';
-
-  const statusColor = isDone
-    ? '#22C55E'
-    : picked
-    ? '#2563EB'
-    : '#F59E0B';
-
-  // ============================================================
-  // MAIN RENDER
-  // ============================================================
+  // -------------------------------------------------------------------
+  // Render
+  // -------------------------------------------------------------------
   return (
-    <SafeAreaView style={[styles.safeArea, { backgroundColor: bgColor }]}>
-      <StatusBar
-        barStyle="light-content"
-        backgroundColor={navBg}
-      />
+    <SafeAreaView style={[styles.safeArea, { backgroundColor: colors.bg }]}>
+      <StatusBar barStyle="light-content" backgroundColor={colors.heroBg} />
 
-      {/* ======================================================
-          HEADER
-          ====================================================== */}
-      <View style={[styles.header, { backgroundColor: theme?.headerBox || '#FFFFFF' }]}>
+      {/* ---------- Header ---------- */}
+      <View style={[styles.header, { backgroundColor: colors.heroBg }]}>
         <TouchableOpacity
-          style={styles.headerIconBtn}
+          style={styles.headerBtn}
           onPress={() => navigation.goBack()}
-          activeOpacity={0.7}
+          activeOpacity={0.75}
+          accessibilityLabel="Go back"
         >
-          <Icon name="arrow-back" size={22} color={textColor} />
+          <Icon name="arrow-back" size={21} color="#FFFFFF" />
         </TouchableOpacity>
 
-        <Text
-          style={[styles.headerTitle, { color: textColor }]}
-          numberOfLines={1}
-        >
-          {taskTitle}
-        </Text>
+        <View style={styles.headerCenter}>
+          <Text style={styles.headerEyebrow}>GROUP TASK</Text>
+          <Text style={styles.headerTitle} numberOfLines={1}>
+            {groupName}
+          </Text>
+        </View>
 
         <TouchableOpacity
-          style={[styles.headerIconBtn, styles.deleteBtnBg]}
+          style={styles.headerBtn}
           onPress={DeleteTask}
-          disabled={loading}
-          activeOpacity={0.7}
+          disabled={busy}
+          activeOpacity={0.75}
+          accessibilityLabel="Delete task"
         >
-          <Icon name="trash-outline" size={20} color="#EF4444" />
+          <Icon name="trash-outline" size={19} color="#FCA5A5" />
         </TouchableOpacity>
       </View>
 
       <ScrollView
         showsVerticalScrollIndicator={false}
-        contentContainerStyle={styles.scrollContainer}
+        contentContainerStyle={styles.scroll}
+        refreshControl={
+          <RefreshControl
+            refreshing={refreshing}
+            onRefresh={() => loadDetail(true)}
+            tintColor={colors.primary}
+          />
+        }
       >
-        {/* ====================================================
-            HERO SECTION
-            ==================================================== */}
-        <View style={[styles.heroSection, { backgroundColor: cardBg }]}>
-          <View style={[styles.iconContainer, { backgroundColor: `${primaryColor}22` }]}>
-            <Icon name="document-text-outline" size={38} color={primaryColor} />
+        {/* ---------- Hero ---------- */}
+        <View style={[styles.hero, { backgroundColor: colors.heroBg }]}>
+          <Text style={styles.heroTitle}>{task?.title || 'Group Task'}</Text>
+
+          <View style={styles.chipRow}>
+            <Chip {...statusChip} />
+            <Chip
+              icon={typeChip.icon}
+              label={typeChip.label}
+              bg="rgba(255,255,255,0.16)"
+              fg="#FFFFFF"
+            />
+            {geofenceOn ? (
+              <Chip icon="notifications" label="PLACE REMINDER ON" bg="rgba(255,255,255,0.16)" fg="#FFFFFF" />
+            ) : null}
           </View>
 
-          <Text style={[styles.taskTitle, { color: textColor }]}>
-            {taskTitle}
-          </Text>
-
-          <Text style={[styles.taskSubtitle, { color: subTextColor }]}>
-            {task?.createdByName
-              ? `Created by: ${task.createdByName}`
-              : 'Group Task'}
-          </Text>
-
-          {/* ==================================================
-              STATUS BADGE
-              ================================================== */}
-          <View
-            style={[
-              styles.statusBadge,
-              { backgroundColor: `${statusColor}22` },
-            ]}
-          >
-            <Text style={[styles.statusText, { color: statusColor }]}>
-              {statusLabel}
-            </Text>
-          </View>
-        </View>
-
-        {/* ====================================================
-            PICK / IGNORE BUTTONS
-            ==================================================== */}
-        <View style={styles.buttonRow}>
-          <TouchableOpacity
-            style={[
-              styles.primaryBtn,
-              {
-                backgroundColor: picked
-                  ? `${statusColor}22`
-                  : theme?.primaryBtn || '#000000',
-              },
-            ]}
-            onPress={PickTaskByMe}
-            disabled={loading || picked}
-            activeOpacity={0.8}
-          >
-            <View style={styles.btnContent}>
-              {loading ? (
-                <ActivityIndicator size="small" color="#FFFFFF" />
-              ) : (
-                <>
-                  <Text
-                    style={[
-                      styles.primaryText,
-                      { color: picked ? '#22C55E' : '#FFFFFF' },
-                    ]}
-                  >
-                    {picked ? '✓ ALREADY PICKED' : 'PICK'}
-                  </Text>
-                  {!picked && (
-                    <Icon
-                      name="checkmark"
-                      size={18}
-                      color="#FFFFFF"
-                      style={styles.btnIconRight}
-                    />
-                  )}
-                </>
-              )}
-            </View>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={[
-              styles.secondaryBtn,
-              {
-                backgroundColor: cardBg,
-                borderColor: subTextColor,
-              },
-            ]}
-            onPress={IgnoreTaskByMe}
-            disabled={loading}
-            activeOpacity={0.8}
-          >
-            <View style={styles.btnContent}>
-              <Text style={[styles.secondaryText, { color: textColor }]}>
-                IGNORE
+          <View style={styles.heroMeta}>
+            <View style={[styles.avatar, { backgroundColor: 'rgba(255,255,255,0.22)' }]}>
+              <Text style={styles.avatarText}>
+                {initialsOf(task?.createdByName)}
               </Text>
-              <Icon
-                name="close"
-                size={18}
-                color={textColor}
-                style={styles.btnIconRight}
-              />
             </View>
-          </TouchableOpacity>
+            <View>
+              <Text style={styles.heroMetaLabel}>Created by</Text>
+              <Text style={styles.heroMetaValue}>
+                {task?.createdByName || 'Group member'}
+              </Text>
+            </View>
+            {detailLoading ? (
+              <View style={styles.heroLoading}>
+                <ActivityIndicator size="small" color="#BFDBFE" />
+                <Text style={styles.heroLoadingText}>Loading details…</Text>
+              </View>
+            ) : null}
+          </View>
         </View>
 
-        {/* ====================================================
-            DESCRIPTION
-            ==================================================== */}
-        <View style={[styles.card, { backgroundColor: cardBg }]}>
-          <View style={styles.cardHeader}>
-            <Icon name="clipboard-outline" size={20} color={primaryColor} />
-            <Text style={[styles.cardHeaderText, { color: textColor }]}>
-              Task Description
+        {/* ---------- Actions ---------- */}
+        {!isDone ? (
+          <View style={[styles.card, { backgroundColor: colors.card, borderColor: colors.border }]}>
+            <SectionTitle icon="flash-outline" title="Actions" colors={colors} />
+            <View style={styles.actionRow}>
+              <TouchableOpacity
+                testID="group-task-pick"
+                style={[
+                  styles.actionPrimary,
+                  { backgroundColor: picked ? colors.cardSoft : colors.primary },
+                  (busy || picked) && styles.disabled,
+                ]}
+                onPress={PickTaskByMe}
+                disabled={busy || picked}
+                activeOpacity={0.85}
+              >
+                {action === 'pick' ? (
+                  <ActivityIndicator size="small" color="#FFFFFF" />
+                ) : (
+                  <>
+                    <Icon
+                      name={picked ? 'checkmark-circle' : 'hand-left-outline'}
+                      size={18}
+                      color={picked ? colors.primary : '#FFFFFF'}
+                    />
+                    <Text style={[styles.actionPrimaryText, picked && { color: colors.primary }]}>
+                      {pickedByMe ? 'PICKED BY YOU' : pickedByOther ? 'ALREADY PICKED' : 'PICK TASK'}
+                    </Text>
+                  </>
+                )}
+              </TouchableOpacity>
+
+              {!picked ? (
+                <TouchableOpacity
+                  testID="group-task-ignore"
+                  style={[styles.actionSecondary, { borderColor: colors.border, backgroundColor: colors.card }]}
+                  onPress={IgnoreTaskByMe}
+                  disabled={busy}
+                  activeOpacity={0.85}
+                >
+                  {action === 'ignore' ? (
+                    <ActivityIndicator size="small" color={colors.muted} />
+                  ) : (
+                    <>
+                      <Icon name="close-circle-outline" size={18} color={colors.muted} />
+                      <Text style={[styles.actionSecondaryText, { color: colors.text }]}>IGNORE</Text>
+                    </>
+                  )}
+                </TouchableOpacity>
+              ) : null}
+            </View>
+
+            {pickedByMe ? (
+              <TouchableOpacity
+                testID="group-task-done"
+                style={[styles.actionDone, { backgroundColor: colors.success }]}
+                onPress={MarkAsDone}
+                disabled={busy}
+                activeOpacity={0.85}
+              >
+                {action === 'done' ? (
+                  <ActivityIndicator size="small" color="#FFFFFF" />
+                ) : (
+                  <>
+                    <Icon name="checkmark-done-circle-outline" size={19} color="#FFFFFF" />
+                    <Text style={styles.actionDoneText}>MARK AS DONE</Text>
+                  </>
+                )}
+              </TouchableOpacity>
+            ) : null}
+
+            {pickedByOther ? (
+              <Text style={[styles.actionHint, { color: colors.muted }]}>
+                {task?.assignedToName || 'A group member'} has already picked this task.
+              </Text>
+            ) : null}
+          </View>
+        ) : (
+          <View style={[styles.doneBanner, { backgroundColor: colors.successSoft }]}>
+            <Icon name="checkmark-circle" size={20} color={colors.success} />
+            <Text style={[styles.doneBannerText, { color: colors.success }]}>
+              This task has been completed.
             </Text>
           </View>
+        )}
 
-          <Text style={[styles.descriptionText, { color: subTextColor }]}>
+        {/* ---------- Location (THE FIX) ---------- */}
+        {hasPlace ? (
+          <View style={[styles.card, { backgroundColor: colors.card, borderColor: colors.border }]}>
+            <SectionTitle
+              icon="location"
+              title="Saved Place"
+              colors={colors}
+              right={
+                <Chip
+                  icon={geofenceOn ? 'notifications' : 'notifications-off'}
+                  label={geofenceOn ? 'REMINDER ON' : 'REMINDER OFF'}
+                  bg={geofenceOn ? colors.successSoft : colors.dangerSoft}
+                  fg={geofenceOn ? colors.success : colors.danger}
+                />
+              }
+            />
+
+            <TouchableOpacity style={styles.mapWrap} onPress={openInMaps} activeOpacity={0.9}>
+              {mapHtml ? (
+                <WebView
+                  originWhitelist={['*']}
+                  source={{ html: mapHtml }}
+                  style={styles.map}
+                  scrollEnabled={false}
+                  javaScriptEnabled
+                  domStorageEnabled
+                  pointerEvents="none"
+                />
+              ) : (
+                <View style={[styles.mapFallback, { backgroundColor: colors.cardSoft }]}>
+                  <Icon name="map-outline" size={30} color={colors.muted} />
+                </View>
+              )}
+              <View style={styles.mapHint}>
+                <Icon name="expand-outline" size={11} color="#FFFFFF" />
+                <Text style={styles.mapHintText}>TAP TO OPEN MAP</Text>
+              </View>
+            </TouchableOpacity>
+
+            {distanceFromMe !== null ? (
+              <View style={[styles.distancePill, { backgroundColor: colors.primarySoft }]}>
+                <Icon name="walk-outline" size={15} color={colors.primary} />
+                <Text style={[styles.distanceText, { color: colors.primary }]}>
+                  You are {formatDistance(distanceFromMe)} away from this place
+                </Text>
+              </View>
+            ) : null}
+
+            <InfoRow
+              icon="pin-outline"
+              label="Coordinates"
+              value={formatCoordinates(latitude, longitude)}
+              colors={colors}
+            />
+            <InfoRow
+              icon="radio-outline"
+              label="Alert radius"
+              value={`Remind me within ${formatDistance(radiusMeters)}`}
+              colors={colors}
+            />
+            <InfoRow
+              icon="notifications-outline"
+              label="Place reminder"
+              value={
+                geofenceOn
+                  ? 'Alerts you when you arrive near this place'
+                  : 'Arrival alerts are turned off for this task'
+              }
+              colors={colors}
+              last
+            />
+
+            <View style={styles.locationButtons}>
+              <TouchableOpacity
+                style={[styles.locationBtnPrimary, { backgroundColor: colors.primary }]}
+                onPress={openDirections}
+                activeOpacity={0.85}
+              >
+                <Icon name="navigate-outline" size={16} color="#FFFFFF" />
+                <Text style={styles.locationBtnPrimaryText}>DIRECTIONS</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.locationBtnSecondary, { borderColor: colors.border }]}
+                onPress={openInMaps}
+                activeOpacity={0.85}
+              >
+                <Icon name="map-outline" size={16} color={colors.primary} />
+                <Text style={[styles.locationBtnSecondaryText, { color: colors.primary }]}>OPEN MAP</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        ) : placeMissing ? (
+          <View style={[styles.card, styles.warningCard, { backgroundColor: colors.warningSoft, borderColor: colors.border }]}>
+            <SectionTitle icon="location-outline" title="Saved Place" colors={colors} />
+            <Text style={[styles.warningText, { color: colors.text }]}>
+              This task was created with a place reminder, but no location
+              arrived from the server. Open the task from the dashboard again,
+              or re-save its place from Edit Task.
+            </Text>
+          </View>
+        ) : null}
+
+        {/* ---------- Description ---------- */}
+        <View style={[styles.card, { backgroundColor: colors.card, borderColor: colors.border }]}>
+          <SectionTitle icon="clipboard-outline" title="Description" colors={colors} />
+          <Text style={[styles.description, { color: colors.muted }]}>
             {task?.description || 'No description available for this task.'}
           </Text>
+        </View>
 
-          {task?.dueDate ? (
-            <View style={styles.metaRow}>
-              <Icon name="calendar-outline" size={16} color={subTextColor} />
-              <Text style={[styles.metaText, { color: subTextColor }]}>
-                {task.dueDate}
-                {task?.dueTime ? `  •  ${String(task.dueTime).slice(0, 5)}` : ''}
-              </Text>
-            </View>
+        {/* ---------- Schedule & people ---------- */}
+        <View style={[styles.card, { backgroundColor: colors.card, borderColor: colors.border }]}>
+          <SectionTitle icon="calendar-outline" title="Schedule & People" colors={colors} />
+          <InfoRow
+            icon="calendar-outline"
+            label="Due date"
+            value={formatDate(task?.dueDate)}
+            colors={colors}
+          />
+          {hasDueTime ? (
+            <InfoRow
+              icon="time-outline"
+              label="Due time"
+              value={formatTime(task?.dueTime)}
+              colors={colors}
+            />
           ) : null}
+          <InfoRow
+            icon="people-outline"
+            label="Group"
+            value={groupName}
+            colors={colors}
+          />
+          <InfoRow
+            icon="person-outline"
+            label="Created by"
+            value={task?.createdByName || 'Group member'}
+            colors={colors}
+          />
+          <InfoRow
+            icon="hand-left-outline"
+            label="Picked by"
+            value={task?.assignedToName || (picked ? 'A group member' : 'Not picked yet')}
+            colors={colors}
+            last
+          />
 
-          {task?.assignedToName ? (
-            <View style={styles.metaRow}>
-              <Icon name="person-outline" size={16} color={subTextColor} />
-              <Text style={[styles.metaText, { color: subTextColor }]}>
-                Picked by: {task.assignedToName}
-              </Text>
-            </View>
+          {mentions.length ? (
+            <>
+              <Text style={[styles.mentionsLabel, { color: colors.muted }]}>MENTIONED</Text>
+              <View style={styles.mentionWrap}>
+                {mentions.map((name, index) => (
+                  <View key={`${name}-${index}`} style={[styles.mentionChip, { backgroundColor: colors.primarySoft }]}>
+                    <Icon name="at-outline" size={11} color={colors.primary} />
+                    <Text style={[styles.mentionText, { color: colors.primary }]}>{name}</Text>
+                  </View>
+                ))}
+              </View>
+            </>
           ) : null}
         </View>
 
-        {/* ====================================================
-            DELETE TASK
-            ==================================================== */}
+        {/* ---------- Danger zone ---------- */}
         <TouchableOpacity
-          style={styles.deleteBtn}
+          style={[styles.deleteBtn, { backgroundColor: colors.dangerSoft }]}
           onPress={DeleteTask}
-          disabled={loading}
-          activeOpacity={0.8}
+          disabled={busy}
+          activeOpacity={0.85}
         >
-          <View style={styles.btnContent}>
-            <Icon
-              name="trash-outline"
-              size={18}
-              color="#EF4444"
-              style={styles.btnIconLeft}
-            />
-            <Text style={styles.deleteText}>DELETE TASK</Text>
-          </View>
+          {action === 'delete' ? (
+            <ActivityIndicator size="small" color={colors.danger} />
+          ) : (
+            <>
+              <Icon name="trash-outline" size={17} color={colors.danger} />
+              <Text style={[styles.deleteText, { color: colors.danger }]}>DELETE TASK</Text>
+            </>
+          )}
         </TouchableOpacity>
 
-        <View style={{ height: 30 }} />
+        <View style={{ height: 26 }} />
       </ScrollView>
 
-      {/* ======================================================
-          BOTTOM NAVIGATION
-          ====================================================== */}
-      <View style={[styles.bottom, { backgroundColor: navBg }]}>
-        <TouchableOpacity
-          style={styles.iconBtn}
-          onPress={() => navigation.navigate('HomeDashboard')}
-          activeOpacity={0.7}
-        >
-          <Icon name="home-outline" size={22} color="#94A3B8" />
-          <Text style={styles.navLabel}>Home</Text>
-        </TouchableOpacity>
-
-        <TouchableOpacity
-          style={styles.iconBtn}
-          onPress={() => navigation.navigate('ContactScreen')}
-          activeOpacity={0.7}
-        >
-          <Icon name="people-outline" size={22} color="#94A3B8" />
-          <Text style={styles.navLabel}>Contacts</Text>
-        </TouchableOpacity>
-
-        <TouchableOpacity
-          style={styles.iconBtn}
-          onPress={() => navigation.navigate('TimeBasedHistoryScreen')}
-          activeOpacity={0.7}
-        >
-          <Icon name="time-outline" size={22} color="#94A3B8" />
-          <Text style={styles.navLabel}>History</Text>
-        </TouchableOpacity>
-
-        <TouchableOpacity
-          style={styles.iconBtn}
-          onPress={() => navigation.navigate('SettingScreen')}
-          activeOpacity={0.7}
-        >
-          <Icon name="settings-outline" size={22} color="#94A3B8" />
-          <Text style={styles.navLabel}>Settings</Text>
-        </TouchableOpacity>
+      {/* ---------- Bottom navigation ---------- */}
+      <View style={[styles.bottomNav, { backgroundColor: colors.navBg }]}>
+        {[
+          { name: 'HomeDashboard', icon: 'home-outline', label: 'Home' },
+          { name: 'ContactScreen', icon: 'people-outline', label: 'Contacts' },
+          { name: 'TimeBasedHistoryScreen', icon: 'time-outline', label: 'History' },
+          { name: 'SettingScreen', icon: 'settings-outline', label: 'Settings' },
+        ].map(item => (
+          <TouchableOpacity
+            key={item.name}
+            style={styles.navBtn}
+            onPress={() => navigation.navigate(item.name)}
+            activeOpacity={0.75}
+          >
+            <Icon name={item.icon} size={22} color="#CBD5E1" />
+            <Text style={styles.navLabel}>{item.label}</Text>
+          </TouchableOpacity>
+        ))}
       </View>
     </SafeAreaView>
   );
@@ -673,230 +819,261 @@ const TaskGroupOverviewScreen = ({ navigation, route }) => {
 
 export default TaskGroupOverviewScreen;
 
-// ============================================================
-// STYLES
-// ============================================================
+// ---------------------------------------------------------------------
+// Styles
+// ---------------------------------------------------------------------
 const styles = StyleSheet.create({
-  safeArea: {
-    flex: 1,
-    backgroundColor: '#F4F6F9',
-  },
+  safeArea: { flex: 1 },
 
-  // ==================
-  // HEADER
-  // ==================
   header: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 14,
-    paddingVertical: 12,
+    paddingHorizontal: 16,
+    paddingTop: 8,
+    paddingBottom: 14,
   },
-
-  headerIconBtn: {
+  headerBtn: {
     width: 38,
     height: 38,
     borderRadius: 19,
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: 'rgba(148, 163, 184, 0.12)',
+    backgroundColor: 'rgba(255,255,255,0.14)',
   },
-
-  deleteBtnBg: {
-    backgroundColor: 'rgba(239, 68, 68, 0.12)',
+  headerCenter: { flex: 1, marginHorizontal: 12 },
+  headerEyebrow: {
+    color: '#BFDBFE',
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 1.4,
   },
+  headerTitle: { color: '#FFFFFF', fontSize: 16, fontWeight: '800', marginTop: 2 },
 
-  headerTitle: {
-    flex: 1,
-    fontSize: 16,
-    fontWeight: '700',
-    marginHorizontal: 12,
-  },
+  scroll: { paddingHorizontal: 16, paddingTop: 16, paddingBottom: 8 },
 
-  // ==================
-  // SCROLL
-  // ==================
-  scrollContainer: {
-    paddingHorizontal: 16,
-    paddingTop: 12,
-    paddingBottom: 20,
-  },
-
-  // ==================
-  // HERO
-  // ==================
-  heroSection: {
-    alignItems: 'center',
-    paddingVertical: 24,
-    paddingHorizontal: 18,
-    borderRadius: 16,
-    marginBottom: 16,
-  },
-
-  iconContainer: {
-    width: 78,
-    height: 78,
-    borderRadius: 39,
-    alignItems: 'center',
-    justifyContent: 'center',
+  hero: {
+    borderRadius: 20,
+    padding: 18,
     marginBottom: 14,
   },
-
-  taskTitle: {
-    fontSize: 21,
-    fontWeight: '700',
-    textAlign: 'center',
-    marginBottom: 6,
-  },
-
-  taskSubtitle: {
-    fontSize: 13,
-    textAlign: 'center',
-    marginBottom: 12,
-  },
-
-  statusBadge: {
-    paddingHorizontal: 16,
-    paddingVertical: 6,
-    borderRadius: 20,
-  },
-
-  statusText: {
-    fontSize: 12,
-    fontWeight: '700',
-  },
-
-  // ==================
-  // BUTTONS
-  // ==================
-  buttonRow: {
-    flexDirection: 'row',
-    gap: 12,
-    marginBottom: 16,
-  },
-
-  primaryBtn: {
-    flex: 1,
-    paddingVertical: 14,
-    borderRadius: 12,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-
-  secondaryBtn: {
-    flex: 1,
-    paddingVertical: 14,
-    borderRadius: 12,
-    borderWidth: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-
-  btnContent: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-
-  primaryText: {
-    fontSize: 14,
-    fontWeight: '700',
+  heroTitle: {
     color: '#FFFFFF',
-  },
-
-  secondaryText: {
-    fontSize: 14,
-    fontWeight: '700',
-  },
-
-  btnIconRight: {
-    marginLeft: 6,
-  },
-
-  btnIconLeft: {
-    marginRight: 6,
-  },
-
-  // ==================
-  // CARD
-  // ==================
-  card: {
-    borderRadius: 16,
-    padding: 16,
-    marginBottom: 16,
-  },
-
-  cardHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
+    fontSize: 21,
+    fontWeight: '800',
+    lineHeight: 27,
     marginBottom: 12,
-    gap: 8,
   },
-
-  cardHeaderText: {
-    fontSize: 15,
-    fontWeight: '700',
-  },
-
-  descriptionText: {
-    fontSize: 13,
-    lineHeight: 20,
-    marginBottom: 6,
-  },
-
-  metaRow: {
+  chipRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
+  chip: {
     flexDirection: 'row',
     alignItems: 'center',
-    marginTop: 8,
-    gap: 6,
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 999,
   },
-
-  metaText: {
-    fontSize: 12,
-  },
-
-  // ==================
-  // DELETE
-  // ==================
-  deleteBtn: {
-    paddingVertical: 14,
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: 'rgba(239, 68, 68, 0.35)',
-    backgroundColor: 'rgba(239, 68, 68, 0.08)',
+  chipText: { fontSize: 10, fontWeight: '800', letterSpacing: 0.6 },
+  heroMeta: { flexDirection: 'row', alignItems: 'center', marginTop: 16, gap: 10 },
+  avatar: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
     alignItems: 'center',
     justifyContent: 'center',
   },
+  avatarText: { color: '#FFFFFF', fontSize: 12, fontWeight: '800' },
+  heroMetaLabel: { color: '#BFDBFE', fontSize: 10, fontWeight: '700', letterSpacing: 0.8 },
+  heroMetaValue: { color: '#FFFFFF', fontSize: 13, fontWeight: '700', marginTop: 2 },
+  heroLoading: { flexDirection: 'row', alignItems: 'center', gap: 6, marginLeft: 'auto' },
+  heroLoadingText: { color: '#BFDBFE', fontSize: 11, fontWeight: '600' },
 
-  deleteText: {
-    fontSize: 14,
-    fontWeight: '700',
-    color: '#EF4444',
+  card: {
+    borderRadius: 18,
+    borderWidth: 1,
+    padding: 16,
+    marginBottom: 14,
   },
+  sectionHeader: { flexDirection: 'row', alignItems: 'center', marginBottom: 14 },
+  sectionIcon: {
+    width: 28,
+    height: 28,
+    borderRadius: 9,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginRight: 9,
+  },
+  sectionTitle: { flex: 1, fontSize: 14, fontWeight: '800' },
 
-  // ==================
-  // BOTTOM NAV
-  // ==================
-  bottom: {
+  actionRow: { flexDirection: 'row', gap: 10 },
+  actionPrimary: {
+    flex: 1,
+    minHeight: 50,
+    borderRadius: 14,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    paddingHorizontal: 12,
+  },
+  actionPrimaryText: { color: '#FFFFFF', fontSize: 13, fontWeight: '800', letterSpacing: 0.4 },
+  actionSecondary: {
+    flex: 1,
+    minHeight: 50,
+    borderRadius: 14,
+    borderWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    paddingHorizontal: 12,
+  },
+  actionSecondaryText: { fontSize: 13, fontWeight: '800', letterSpacing: 0.4 },
+  actionDone: {
+    minHeight: 50,
+    borderRadius: 14,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    marginTop: 10,
+  },
+  actionDoneText: { color: '#FFFFFF', fontSize: 13, fontWeight: '800', letterSpacing: 0.4 },
+  actionHint: { fontSize: 12, lineHeight: 17, marginTop: 10, textAlign: 'center' },
+  disabled: { opacity: 0.75 },
+
+  doneBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 9,
+    borderRadius: 14,
+    padding: 14,
+    marginBottom: 14,
+  },
+  doneBannerText: { fontSize: 13, fontWeight: '800' },
+
+  mapWrap: {
+    height: 215,
+    borderRadius: 16,
+    overflow: 'hidden',
+    backgroundColor: '#E2E8F0',
+    marginBottom: 12,
+  },
+  map: { flex: 1, backgroundColor: 'transparent' },
+  mapFallback: { flex: 1, alignItems: 'center', justifyContent: 'center' },
+  mapHint: {
+    position: 'absolute',
+    right: 10,
+    bottom: 10,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: 'rgba(15,23,42,0.68)',
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 999,
+  },
+  mapHintText: { color: '#FFFFFF', fontSize: 9, fontWeight: '800', letterSpacing: 0.5 },
+  distancePill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    borderRadius: 12,
+    paddingHorizontal: 11,
+    paddingVertical: 9,
+    marginBottom: 6,
+  },
+  distanceText: { flex: 1, fontSize: 12, fontWeight: '700' },
+
+  infoRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: 11,
+  },
+  infoIcon: {
+    width: 30,
+    height: 30,
+    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginRight: 11,
+  },
+  infoTextGroup: { flex: 1 },
+  infoLabel: {
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 0.9,
+    textTransform: 'uppercase',
+  },
+  infoValue: { fontSize: 13, fontWeight: '700', marginTop: 3 },
+
+  locationButtons: { flexDirection: 'row', gap: 10, marginTop: 14 },
+  locationBtnPrimary: {
+    flex: 1,
+    minHeight: 46,
+    borderRadius: 13,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 7,
+  },
+  locationBtnPrimaryText: { color: '#FFFFFF', fontSize: 12, fontWeight: '800', letterSpacing: 0.4 },
+  locationBtnSecondary: {
+    flex: 1,
+    minHeight: 46,
+    borderRadius: 13,
+    borderWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 7,
+  },
+  locationBtnSecondaryText: { fontSize: 12, fontWeight: '800', letterSpacing: 0.4 },
+
+  warningCard: { borderWidth: 1 },
+  warningText: { fontSize: 13, lineHeight: 19 },
+
+  description: { fontSize: 14, lineHeight: 21 },
+
+  mentionsLabel: {
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 0.9,
+    marginTop: 14,
+    marginBottom: 8,
+  },
+  mentionWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: 7 },
+  mentionChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    borderRadius: 999,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+  },
+  mentionText: { fontSize: 11, fontWeight: '700' },
+
+  deleteBtn: {
+    minHeight: 50,
+    borderRadius: 14,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    marginBottom: 6,
+  },
+  deleteText: { fontSize: 13, fontWeight: '800', letterSpacing: 0.4 },
+
+  bottomNav: {
     flexDirection: 'row',
     justifyContent: 'space-around',
     alignItems: 'center',
-    paddingTop: 10,
-    paddingBottom: 10,
-    borderTopWidth: 1,
-    borderTopColor: 'rgba(148, 163, 184, 0.15)',
+    paddingTop: 9,
+    paddingBottom: 9,
   },
-
-  iconBtn: {
-    alignItems: 'center',
-  },
-
-  navLabel: {
-    fontSize: 10,
-    marginTop: 4,
-    color: '#94A3B8',
-    fontWeight: '500',
-  },
+  navBtn: { alignItems: 'center', minWidth: 58 },
+  navLabel: { color: '#CBD5E1', fontSize: 10, fontWeight: '600', marginTop: 3 },
 });
+
 
 
 

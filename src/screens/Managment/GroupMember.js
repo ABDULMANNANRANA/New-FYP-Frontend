@@ -17,7 +17,7 @@ import { useTheme } from '../../context/ThemeContext';
 import { BASE_URL } from '../../config/api';
 
 const GroupMembersScreen = ({ navigation, route }) => {
-  const { theme } = useTheme();
+  const { theme, isDark } = useTheme();
 
   const groupId = route?.params?.groupId;
   const groupName = route?.params?.groupName || 'Group';
@@ -25,6 +25,18 @@ const GroupMembersScreen = ({ navigation, route }) => {
   const [members, setMembers] = useState([]);
   const [totalMembers, setTotalMembers] = useState(0);
   const [loading, setLoading] = useState(true);
+  const openMemberProfile = member => navigation.navigate('ContactProfileScreen', {
+    member: {
+      id: member.id,
+      name: member.name,
+      phone: member.phone,
+      role: member.role,
+      isRegistered: member.isRegistered,
+      addedAt: member.addedAt,
+    },
+    groupId,
+    groupName,
+  });
 
   const fetchMembers = useCallback(async () => {
     if (!groupId) {
@@ -97,7 +109,12 @@ const GroupMembersScreen = ({ navigation, route }) => {
     const firstLetter = displayName.charAt(0).toUpperCase();
 
     return (
-      <View
+      <TouchableOpacity
+        testID={`member-card-${item.id}`}
+        accessibilityRole="button"
+        accessibilityLabel={`View ${displayName} profile`}
+        activeOpacity={0.75}
+        onPress={() => openMemberProfile(item)}
         style={[
           styles.memberCard,
           { backgroundColor: theme.card },
@@ -188,8 +205,31 @@ const GroupMembersScreen = ({ navigation, route }) => {
               </Text>
             </View>
           </View>
+
+          <View style={styles.editRow}>
+            <Icon
+              name="create-outline"
+              size={13}
+              color={isDark ? '#2DD4BF' : '#099D9F'}
+            />
+            <Text
+              style={[
+                styles.editText,
+                { color: isDark ? '#2DD4BF' : '#099D9F' },
+              ]}
+            >
+              Tap to view profile
+            </Text>
+          </View>
         </View>
-      </View>
+
+        <Icon
+          name="chevron-forward"
+          size={20}
+          color={isDark ? '#94A3B8' : '#94A3B8'}
+          style={styles.chevron}
+        />
+      </TouchableOpacity>
     );
   };
 
@@ -431,6 +471,23 @@ const styles = StyleSheet.create({
   statusText: {
     fontSize: 11,
     fontWeight: '700',
+  },
+
+  editRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginTop: 10,
+  },
+
+  editText: {
+    fontSize: 11,
+    fontWeight: '700',
+    marginLeft: 5,
+  },
+
+  chevron: {
+    alignSelf: 'center',
+    marginLeft: 4,
   },
 
   loadingContainer: {

@@ -23,6 +23,7 @@ import GroupMembersScreen from '../screens/Managment/GroupMember';
 import ForwardTaskTo from '../screens/Managment/ForwardTaskTo';
 import ContactScreen from '../screens/User/ContactScreen';
 import AddContact from '../screens/User/AddContact';
+import ContactProfileScreen from '../screens/User/ContactProfileScreen';
 
 import HistoryScreen from '../screens/Tasks/HistoryScreen';
 
@@ -150,6 +151,11 @@ const MainStack = () => {
       <Stack.Screen
         name="AddContact"
         component={AddContact}
+      />
+
+      <Stack.Screen
+        name="ContactProfileScreen"
+        component={ContactProfileScreen}
       />
 
       {/* =========================

@@ -13,6 +13,7 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { WebView } from 'react-native-webview';
+import { useFocusEffect } from '@react-navigation/native';
 
 import Icon from '@react-native-vector-icons/ionicons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -102,12 +103,72 @@ const TaskOverviewScreen = ({ navigation, route }) => {
     Boolean(routeTask?.id)
   );
 
+  // Sender-only delivery report for a task that was forwarded.
+  const [forwardStatus, setForwardStatus] = useState([]);
+  const [forwardStatusLoading, setForwardStatusLoading] = useState(false);
+
   // Dynamic Theme Colors
   const isDark = theme?.bg === '#121212' || theme?.bg === '#000000';
   const bgColor = theme?.bg || '#F4F6F9';
   const cardBg = theme?.card || '#FFFFFF';
   const textColor = theme?.text || '#0F172A';
   const navBg = theme?.bottomNav || '#0F172A';
+
+  // ============================================================
+  // SENDER DELIVERY REPORT
+  // Only the creator can call the endpoint. Load it when the task
+  // detail says the logged-in user owns the task.
+  // ============================================================
+  const loadForwardStatus = useCallback(async () => {
+    if (!task?.id) {
+      return;
+    }
+
+    try {
+      const token = await AsyncStorage.getItem('token');
+      const storedUserId = await AsyncStorage.getItem('userId');
+
+      if (!token || !storedUserId) {
+        return;
+      }
+
+      // The API returns 404 when this user is only a receiver (no
+      // forwards sent by them), so just request and ignore failures.
+      setForwardStatusLoading(true);
+
+      const response = await fetch(
+        `${BASE_URL}/Managment/${task.id}/forward-status`,
+        {
+          method: 'GET',
+          headers: {
+            Accept: 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+        }
+      );
+
+      const text = await response.text();
+      const data = text ? JSON.parse(text) : null;
+
+      if (response.ok && data?.success && Array.isArray(data.data)) {
+        setForwardStatus(data.data);
+      }
+    } catch (error) {
+      console.log('Forward Status Fetch Error:', error);
+    } finally {
+      setForwardStatusLoading(false);
+    }
+  }, [task?.id, task?.createdBy]);
+
+  useEffect(() => {
+    loadForwardStatus();
+  }, [loadForwardStatus]);
+
+  useFocusEffect(
+    useCallback(() => {
+      loadForwardStatus();
+    }, [loadForwardStatus])
+  );
 
   // ============================================================
   // LOAD FULL TASK DETAILS (backend fills in the saved place,
@@ -405,6 +466,71 @@ const TaskOverviewScreen = ({ navigation, route }) => {
   };
 
   // ============================================================
+  // IGNORE A FORWARDED COPY (receiver only)
+  // The sender is notified by the API.
+  // ============================================================
+  const IgnoreForwardedTask = async () => {
+    if (!task?.id) {
+      Alert.alert('Error', 'Task ID is missing.');
+      return;
+    }
+
+    Alert.alert(
+      'Ignore Task',
+      'This task will be removed from your dashboard and the sender will be notified. Continue?',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Ignore',
+          style: 'destructive',
+          onPress: async () => {
+            try {
+              const token = await AsyncStorage.getItem('token');
+
+              if (!token) {
+                goToLogin(navigation);
+                return;
+              }
+
+              const response = await fetch(
+                `${BASE_URL}/Task/${task.id}/ignore`,
+                {
+                  method: 'POST',
+                  headers: {
+                    Accept: 'application/json',
+                    Authorization: `Bearer ${token}`,
+                  },
+                }
+              );
+
+              const text = await response.text();
+              const data = text ? JSON.parse(text) : null;
+
+              if (!response.ok || !data?.success) {
+                throw new Error(
+                  data?.message || 'Failed to ignore task.'
+                );
+              }
+
+              Alert.alert('Ignored', 'The sender has been notified.', [
+                {
+                  text: 'OK',
+                  onPress: () => navigation.goBack(),
+                },
+              ]);
+            } catch (error) {
+              Alert.alert(
+                'Error',
+                error?.message || 'Unable to connect to the server.'
+              );
+            }
+          },
+        },
+      ]
+    );
+  };
+
+  // ============================================================
   // DELETE TASK
   // ============================================================
   const DeleteTask = () => {
@@ -535,6 +661,12 @@ const TaskOverviewScreen = ({ navigation, route }) => {
       ? 'SNOOZED'
       : 'PENDING';
 
+  // A task delivered by another user's Forward action.
+  const isForwardedTask = task?.isForwarded === true;
+  const forwardedByText = isForwardedTask
+    ? String(task?.forwardedByName || '').trim()
+    : '';
+
   return (
     <SafeAreaView style={[styles.safeArea, { backgroundColor: bgColor }]}>
       <StatusBar
@@ -640,6 +772,41 @@ const TaskOverviewScreen = ({ navigation, route }) => {
               />
             ) : null}
           </View>
+
+          {isForwardedTask ? (
+            <View
+              style={[
+                styles.forwardedBanner,
+                { backgroundColor: isDark ? '#422006' : '#FEF3C7' },
+              ]}
+            >
+              <Icon
+                name="arrow-redo"
+                size={16}
+                color={isDark ? '#FBBF24' : '#D97706'}
+              />
+              <View style={styles.forwardedBannerTextGroup}>
+                <Text
+                  style={[
+                    styles.forwardedBannerTitle,
+                    { color: isDark ? '#FDE68A' : '#92400E' },
+                  ]}
+                >
+                  Forwarded task
+                </Text>
+                <Text
+                  style={[
+                    styles.forwardedBannerSubtitle,
+                    { color: isDark ? '#FCD34D' : '#B45309' },
+                  ]}
+                >
+                  {forwardedByText
+                    ? `Sent to you by ${forwardedByText}`
+                    : 'Another user forwarded this task to you'}
+                </Text>
+              </View>
+            </View>
+          ) : null}
 
           {/* Title */}
           <Text style={[styles.title, { color: textColor }]}>
@@ -851,8 +1018,120 @@ const TaskOverviewScreen = ({ navigation, route }) => {
           </View>
         ) : null}
 
+        {/* SENDER DELIVERY REPORT */}
+        {forwardStatusLoading || forwardStatus.length > 0 ? (
+          <View
+            style={[
+              styles.forwardStatusCard,
+              { backgroundColor: cardBg },
+            ]}
+          >
+            <View style={styles.forwardStatusHeader}>
+              <Icon name="paper-plane-outline" size={16} color="#2563EB" />
+              <Text style={[styles.forwardStatusTitle, { color: textColor }]}>
+                FORWARDED TO
+              </Text>
+            </View>
+
+            {forwardStatusLoading ? (
+              <ActivityIndicator size="small" color="#94A3B8" />
+            ) : (
+              forwardStatus.map(recipient => {
+                const rowStatus = String(recipient?.status || 'Pending');
+                const isDone = rowStatus === 'Done';
+                const isIgnored = rowStatus === 'Ignored';
+                const statusColor = isDone
+                  ? '#10B981'
+                  : isIgnored
+                    ? '#EF4444'
+                    : '#F59E0B';
+                const statusLabel = isDone
+                  ? 'DONE'
+                  : isIgnored
+                    ? 'IGNORED'
+                    : 'PENDING';
+
+                return (
+                  <View
+                    key={String(recipient.userId)}
+                    style={styles.forwardStatusRow}
+                  >
+                    <View style={styles.forwardStatusAvatar}>
+                      <Text style={styles.forwardStatusAvatarText}>
+                        {String(recipient?.name || 'U')
+                          .trim()
+                          .charAt(0)
+                          .toUpperCase()}
+                      </Text>
+                    </View>
+
+                    <View style={styles.forwardStatusTextGroup}>
+                      <Text
+                        style={[
+                          styles.forwardStatusName,
+                          { color: textColor },
+                        ]}
+                        numberOfLines={1}
+                      >
+                        {recipient?.name || 'User'}
+                      </Text>
+                      <Text style={styles.forwardStatusHint}>
+                        {isDone
+                          ? 'Completed the task'
+                          : isIgnored
+                            ? 'Ignored the task'
+                            : 'Not done yet'}
+                      </Text>
+                    </View>
+
+                    <View
+                      style={[
+                        styles.forwardStatusBadge,
+                        { backgroundColor: `${statusColor}22` },
+                      ]}
+                    >
+                      <View
+                        style={[
+                          styles.forwardStatusDot,
+                          { backgroundColor: statusColor },
+                        ]}
+                      />
+                      <Text
+                        style={[
+                          styles.forwardStatusBadgeText,
+                          { color: statusColor },
+                        ]}
+                      >
+                        {statusLabel}
+                      </Text>
+                    </View>
+                  </View>
+                );
+              })
+            )}
+          </View>
+        ) : null}
+
         {/* BUTTON ACTIONS */}
         <View style={styles.btnWrap}>
+          {/* Receiver of a forwarded task may ignore the copy */}
+          {isForwardedTask && !completed ? (
+            <TouchableOpacity
+              style={[styles.primaryBtn, styles.ignoreBtn]}
+              onPress={IgnoreForwardedTask}
+              activeOpacity={0.8}
+            >
+              <View style={styles.btnContent}>
+                <Icon
+                  name="close-circle-outline"
+                  size={20}
+                  color="#FFFFFF"
+                  style={styles.btnIcon}
+                />
+                <Text style={styles.primaryText}>IGNORE TASK</Text>
+              </View>
+            </TouchableOpacity>
+          ) : null}
           {/* MARK AS COMPLETED */}
           <TouchableOpacity
             style={[
@@ -1080,6 +1359,118 @@ const styles = StyleSheet.create({
 
   detailSpinner: {
     marginLeft: 4,
+  },
+
+  forwardStatusCard: {
+    marginTop: 16,
+    borderRadius: 20,
+    padding: 16,
+    elevation: 2,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.05,
+    shadowRadius: 6,
+  },
+
+  forwardStatusHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginBottom: 12,
+  },
+
+  forwardStatusTitle: {
+    fontSize: 12,
+    fontWeight: '800',
+    letterSpacing: 1,
+    marginLeft: 8,
+  },
+
+  forwardStatusRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: 8,
+  },
+
+  forwardStatusAvatar: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    backgroundColor: '#2563EB',
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+
+  forwardStatusAvatarText: {
+    color: '#FFFFFF',
+    fontSize: 14,
+    fontWeight: '800',
+  },
+
+  forwardStatusTextGroup: {
+    flex: 1,
+    marginLeft: 10,
+  },
+
+  forwardStatusName: {
+    fontSize: 14,
+    fontWeight: '700',
+  },
+
+  forwardStatusHint: {
+    fontSize: 12,
+    color: '#64748B',
+    marginTop: 2,
+  },
+
+  forwardStatusBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 12,
+  },
+
+  forwardStatusDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+    marginRight: 5,
+  },
+
+  forwardStatusBadgeText: {
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 0.4,
+  },
+
+  ignoreBtn: {
+    backgroundColor: '#DC2626',
+  },
+
+  forwardedBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 14,
+    marginBottom: 14,
+  },
+
+  forwardedBannerTextGroup: {
+    flex: 1,
+    marginLeft: 10,
+  },
+
+  forwardedBannerTitle: {
+    fontSize: 13,
+    fontWeight: '800',
+    letterSpacing: 0.3,
+  },
+
+  forwardedBannerSubtitle: {
+    fontSize: 12,
+    fontWeight: '600',
+    marginTop: 2,
   },
 
   title: {

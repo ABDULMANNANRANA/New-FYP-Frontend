@@ -1210,6 +1210,68 @@ const HomeDashboard = ({ navigation }) => {
                       </Text>
                     </View>
                   )}
+
+                  {task.isForwarded && (
+                    <View
+                      style={[
+                        styles.forwardedBadgeRow,
+                        {
+                          backgroundColor: isDark
+                            ? '#422006'
+                            : '#FEF3C7',
+                        },
+                      ]}
+                    >
+                      <Icon
+                        name="arrow-redo"
+                        size={12}
+                        color={isDark ? '#FBBF24' : '#D97706'}
+                      />
+                      <Text
+                        style={[
+                          styles.forwardedBadge,
+                          { color: isDark ? '#FBBF24' : '#B45309' },
+                        ]}
+                        numberOfLines={1}
+                      >
+                        {task.forwardedByName
+                          ? `Forwarded by ${task.forwardedByName}`
+                          : 'Forwarded to you'}
+                      </Text>
+                    </View>
+                  )}
+
+                  {task.hasForwards && (
+                    <View
+                      style={[
+                        styles.deliveryBadgeRow,
+                        {
+                          backgroundColor: isDark
+                            ? '#172554'
+                            : '#DBEAFE',
+                        },
+                      ]}
+                    >
+                      <Icon
+                        name="paper-plane"
+                        size={11}
+                        color={isDark ? '#93C5FD' : '#1D4ED8'}
+                      />
+                      <Text
+                        style={[
+                          styles.deliveryBadgeText,
+                          { color: isDark ? '#BFDBFE' : '#1E40AF' },
+                        ]}
+                        numberOfLines={1}
+                      >
+                        {task.forwardedDoneCount
+                          ? `Forwarded · ${task.forwardedDoneCount} done`
+                          : task.forwardedIgnoredCount
+                            ? `Forwarded · ${task.forwardedIgnoredCount} ignored`
+                            : 'Forwarded · waiting for response'}
+                      </Text>
+                    </View>
+                  )}
                 </View>
               </View>
 
@@ -1762,6 +1824,36 @@ const styles = StyleSheet.create({
     lineHeight: 18,
   },
 
+  deliveryBadgeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginTop: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 10,
+    alignSelf: 'flex-start',
+    backgroundColor: '#DBEAFE',
+  },
+  deliveryBadgeText: {
+    fontSize: 11,
+    fontWeight: '700',
+    marginLeft: 4,
+  },
+  forwardedBadgeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginTop: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 10,
+    alignSelf: 'flex-start',
+    backgroundColor: '#FEF3C7',
+  },
+  forwardedBadge: {
+    fontSize: 11,
+    fontWeight: '700',
+    marginLeft: 4,
+  },
   taskDate: {
     fontSize: 12,
     marginTop: 2,

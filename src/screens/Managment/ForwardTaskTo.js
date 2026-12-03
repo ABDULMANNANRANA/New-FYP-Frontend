@@ -152,9 +152,17 @@ const ForwardTaskTo = ({ navigation, route }) => {
 
             const isRegistered = !!m.isRegistered;
 
+            // /User/groups returns the group-member row id in `id` and
+            // the registered account id in `userId`. Forwarding must target
+            // the account id, otherwise recipients are skipped or a copy
+            // could be delivered to the wrong user.
+            const registeredUserId = isRegistered
+              ? (m.userId ?? null)
+              : null;
+
             members.push({
               id: memberId,
-              registeredUserId: isRegistered ? m.id : null,
+              registeredUserId,
               name: displayName,
               phone,
               isRegistered,

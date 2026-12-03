@@ -13,6 +13,16 @@ const ContactManager = ({ navigation }) => {
   const [alias, setAlias] = useState('');
   const [tab, setTab] = useState('contacts');
   const [search, setSearch] = useState('');
+
+  const openProfile = person => navigation.navigate('ContactProfileScreen', {
+    contact: {
+      id: person.id,
+      name: person.name,
+      phone: person.phone,
+      contactUserId: person.contactUserId ?? null,
+      addedAt: person.addedAt,
+    },
+  });
   const text = theme.text || '#0F172A';
   const muted = theme.subText || '#64748B';
   const surface = theme.card || '#FFFFFF';
@@ -104,8 +114,22 @@ const ContactManager = ({ navigation }) => {
             style={[styles.input, { color: text, borderColor: border, backgroundColor: surface }]} />
           {!contacts.loading && shown.length === 0 ? <Text style={[styles.empty, { color: muted }]}>{search ? 'No matching contacts.' : 'No contacts yet. Send a request above to connect.'}</Text> : null}
           {shown.map(person => <View key={person.id} testID={`accepted-contact-${person.id}`} style={[styles.row, { backgroundColor: surface, borderColor: border }]}>
-            <View style={[styles.avatar, { backgroundColor: isDark ? '#164E4D' : '#D7F1F0' }]}><Text style={[styles.initial, { color: primary }]}>{String(person.name || '?').charAt(0).toUpperCase()}</Text></View>
-            <View style={styles.person}><Text style={[styles.name, { color: text }]}>{person.name}</Text><Text style={[styles.phone, { color: muted }]}>{person.phone}</Text></View>
+            <TouchableOpacity
+              testID={`open-contact-${person.id}`}
+              accessibilityRole="button"
+              accessibilityLabel={`Open ${person.name} profile`}
+              disabled={locked}
+              onPress={() => openProfile(person)}
+              style={styles.personButton}
+            >
+              <View style={[styles.avatar, { backgroundColor: isDark ? '#164E4D' : '#D7F1F0' }]}><Text style={[styles.initial, { color: primary }]}>{String(person.name || '?').charAt(0).toUpperCase()}</Text></View>
+              <View style={styles.person}>
+                <Text style={[styles.name, { color: text }]}>{person.name}</Text>
+                <Text style={[styles.phone, { color: muted }]}>{person.phone || 'No phone number'}</Text>
+                <Text style={[styles.editHint, { color: primary }]}>Tap to view profile</Text>
+              </View>
+              <Icon name="chevron-forward" size={19} color={muted} />
+            </TouchableOpacity>
             <TouchableOpacity testID={`remove-contact-${person.id}`} disabled={locked} accessibilityLabel={`Remove ${person.name}`} onPress={() => remove(person)} style={styles.action}>
               <Icon name="trash-outline" size={21} color={locked ? muted : '#DC2626'} /></TouchableOpacity>
           </View>)}
@@ -136,7 +160,13 @@ const styles = StyleSheet.create({
   groupLink: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 7, paddingVertical: 19 }, groupText: { textDecorationLine: 'underline', fontWeight: '700', fontSize: 12 },
   tabs: { flexDirection: 'row', borderBottomWidth: 1, marginBottom: 17 }, tab: { flex: 1, alignItems: 'center', paddingVertical: 13, borderBottomWidth: 2 }, tabText: { fontSize: 11, fontWeight: '700' },
   row: { flexDirection: 'row', alignItems: 'center', padding: 12, borderWidth: 1, borderRadius: 12, marginBottom: 9, gap: 10 }, avatar: { width: 38, height: 38, borderRadius: 19, justifyContent: 'center', alignItems: 'center' },
-  initial: { fontSize: 16, fontWeight: '700' }, person: { flex: 1 }, name: { fontWeight: '700', fontSize: 14 }, phone: { fontSize: 12, marginTop: 3 }, waiting: { fontSize: 11, marginTop: 6 },
+  initial: { fontSize: 16, fontWeight: '700' },
+  person: { flex: 1 },
+  personButton: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 10 },
+  name: { fontWeight: '700', fontSize: 14 },
+  phone: { fontSize: 12, marginTop: 3 },
+  editHint: { fontSize: 11, marginTop: 5, fontWeight: '700' },
+  waiting: { fontSize: 11, marginTop: 6 },
   action: { padding: 7, minHeight: 42, minWidth: 40, justifyContent: 'center', alignItems: 'center' }, cancel: { fontSize: 12, fontWeight: '700' }, section: { fontWeight: '800', fontSize: 14, marginBottom: 12, marginTop: 8 },
   empty: { textAlign: 'center', fontSize: 13, paddingVertical: 24 }, feedback: { padding: 13, borderRadius: 9, marginBottom: 12 }, feedbackText: { fontSize: 12, lineHeight: 18 },
   errorBox: { padding: 12, borderRadius: 9, backgroundColor: '#FEF2F2', marginBottom: 12 }, error: { color: '#B91C1C', fontSize: 12, lineHeight: 18 }, retry: { fontWeight: '700', paddingTop: 10 }, spinner: { marginBottom: 14 },
